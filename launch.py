@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Grab an OCI Always-Free A1.Flex instance in steps.
 
-Phase 1: no instance yet    -> launch at STEP size (1 OCPU / 6 GB), easy to get.
-Phase 2: instance too small -> resize it up to TARGET (2 OCPU / 12 GB), retrying
-         until the extra capacity exists. Reverts to the working size on
-         failure, so the box we already hold is never lost.
+Phase 1: no instance yet    -> launch at STEP size (1 OCPU / 6 GB) and leave it
+         running, because a stopped A1 does not reserve its cores.
+Phase 2: instance too small -> wait until a *second* STEP-sized slice is
+         actually available, then stop / resize / start the one we hold.
 
-Two instances can't be merged; growing the one we have is the only way OCI
+Two instances can't be merged, so growing the one we hold is the only way OCI
 supports "add another 1/6 to it".
+
+The wait in phase 2 is a throwaway probe instance rather than a blind
+stop-resize-start: stopping a healthy instance to find out there is no capacity
+can leave us unable to start it again. The probe is launched, immediately
+terminated, and only a successful probe triggers the real resize.
 """
 import logging, os, sys, time, oci
 
@@ -22,11 +27,11 @@ BOOT_GB       = 50
 OS_NAME       = "Canonical Ubuntu"
 OS_VERSION    = "24.04 Minimal aarch64"
 DISPLAY_NAME  = os.environ.get("DISPLAY_NAME", "free-a1")
+PROBE_NAME    = DISPLAY_NAME + "-probe"
 SSH_PUB_KEY   = os.environ.get("SSH_PUB_KEY_PATH", "ssh-key-2026-08-24.key.pub")
 SLEEP_SECONDS = int(os.environ.get("SLEEP_SECONDS", "90"))
 MAX_ATTEMPTS  = int(os.environ.get("MAX_ATTEMPTS", "0"))   # 0 = forever
-# Leaving it stopped does NOT reserve the cores - a stopped A1 can fail to
-# restart. Default keeps it running so the capacity stays ours.
+# A stopped A1 does NOT reserve its cores, so we keep it running by default.
 KEEP_STOPPED  = os.environ.get("KEEP_STOPPED", "0") == "1"
 # -----------------------------------------------------------------------------
 
@@ -116,12 +121,15 @@ def find_image():
     return images[0].id
 
 
+def live_instances(name):
+    return [i for i in compute.list_instances(compartment).data
+            if i.display_name == name and i.lifecycle_state not in DEAD]
+
+
 def find_instance():
     """Our instance, or None. Terminated ones don't count."""
-    for i in compute.list_instances(compartment).data:
-        if i.display_name == DISPLAY_NAME and i.lifecycle_state not in DEAD:
-            return i
-    return None
+    found = live_instances(DISPLAY_NAME)
+    return found[0] if found else None
 
 
 def wait_state(iid, state, secs=1200):
@@ -135,12 +143,49 @@ def set_shape(iid, ocpus, mem):
             ocpus=ocpus, memory_in_gbs=mem)))
 
 
+def terminate(iid):
+    """Kill an instance and its boot volume. Never raises."""
+    try:
+        compute.terminate_instance(iid, preserve_boot_volume=False)
+        return True
+    except oci.exceptions.ServiceError as e:
+        log.error("terminate %s failed: %s - %s", iid, e.status, e.message)
+        return False
+
+
+def cleanup_probes():
+    """Drop probe instances a previous run may have left behind.
+
+    A leaked probe eats the very quota we need for the resize, so this runs
+    before anything else.
+    """
+    for p in live_instances(PROBE_NAME):
+        log.info("cleaning up stale probe %s", p.id)
+        terminate(p.id)
+
+
 def public_ip(iid):
     for va in compute.list_vnic_attachments(compartment, instance_id=iid).data:
         ip = network.get_vnic(va.vnic_id).data.public_ip
         if ip:
             return ip
     return None
+
+
+def build_launch_details(ad, name, ocpus, mem, image_id, subnet_id):
+    return oci.core.models.LaunchInstanceDetails(
+        compartment_id=compartment,
+        availability_domain=ad,
+        display_name=name,
+        shape=SHAPE,
+        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
+            ocpus=ocpus, memory_in_gbs=mem),
+        source_details=oci.core.models.InstanceSourceViaImageDetails(
+            image_id=image_id, boot_volume_size_in_gbs=BOOT_GB),
+        create_vnic_details=oci.core.models.CreateVnicDetails(
+            subnet_id=subnet_id, assign_public_ip=True),
+        metadata={"ssh_authorized_keys": open(SSH_PUB_KEY).read()},
+    )
 
 
 def report(inst):
@@ -167,22 +212,10 @@ def report(inst):
             print(f"done={'true' if cores >= TARGET_OCPUS else 'false'}", file=f)
 
 
-def grab(ad, fds):
+def grab(ad, fds, image_id, subnet_id):
     """Phase 1 - launch a STEP-sized instance, retrying past capacity errors."""
-    details = oci.core.models.LaunchInstanceDetails(
-        compartment_id=compartment,
-        availability_domain=ad,
-        display_name=DISPLAY_NAME,
-        shape=SHAPE,
-        shape_config=oci.core.models.LaunchInstanceShapeConfigDetails(
-            ocpus=STEP_OCPUS, memory_in_gbs=STEP_MEM),
-        source_details=oci.core.models.InstanceSourceViaImageDetails(
-            image_id=find_image(), boot_volume_size_in_gbs=BOOT_GB),
-        create_vnic_details=oci.core.models.CreateVnicDetails(
-            subnet_id=ensure_network(), assign_public_ip=True),
-        metadata={"ssh_authorized_keys": open(SSH_PUB_KEY).read()},
-    )
-
+    details = build_launch_details(ad, DISPLAY_NAME, STEP_OCPUS, STEP_MEM,
+                                   image_id, subnet_id)
     attempt = 0
     while True:
         attempt += 1
@@ -209,54 +242,86 @@ def grab(ad, fds):
         time.sleep(SLEEP_SECONDS)
 
 
-def grow(inst):
-    """Phase 2 - resize up to TARGET, reverting if the capacity isn't there.
+def probe(ad, fd, image_id, subnet_id):
+    """Is another STEP-sized slice free right now?
 
-    A flex resize is stop -> change shape -> start. The start is what proves
-    the capacity exists, so a failure there means putting the shape back to
-    the size we know works and trying again later - otherwise a failed grow
-    would leave us holding nothing.
+    Launches a throwaway instance and terminates it immediately. Returns True
+    only if the launch succeeded - which is the one reliable signal that the
+    capacity for the resize exists. The instance we already hold is never
+    touched here.
     """
-    have_ocpus = int(inst.shape_config.ocpus)
-    have_mem = int(inst.shape_config.memory_in_gbs)
-    log.info("have %d OCPU / %d GB, want %d OCPU / %d GB",
-             have_ocpus, have_mem, TARGET_OCPUS, TARGET_MEM)
+    details = build_launch_details(ad, PROBE_NAME, STEP_OCPUS, STEP_MEM,
+                                   image_id, subnet_id)
+    details.fault_domain = fd
+    try:
+        p = compute.launch_instance(details).data
+    except oci.exceptions.ServiceError as e:
+        if e.status == 429:
+            time.sleep(SLEEP_SECONDS * 3)
+        elif not is_capacity_error(e):
+            log.info("probe: %s %s - %s", e.status, e.code, e.message)
+        return False
+
+    log.info("probe succeeded - capacity is free right now")
+    if not terminate(p.id):
+        # a probe we can't kill blocks the resize; try once more next round
+        return False
+    return True
+
+
+def resize(inst, ocpus, mem, fallback):
+    """Stop -> change shape -> start. Reverts to `fallback` if the start fails.
+
+    The start is what actually proves the capacity, so a failure there has to
+    put the shape back to the size we know works, or we end up holding nothing.
+    """
+    have_ocpus, have_mem = fallback
+    try:
+        inst = compute.get_instance(inst.id).data
+        if inst.lifecycle_state == "RUNNING":
+            compute.instance_action(inst.id, "SOFTSTOP")
+        if inst.lifecycle_state != "STOPPED":
+            inst = wait_state(inst.id, "STOPPED")
+
+        set_shape(inst.id, ocpus, mem)
+        compute.instance_action(inst.id, "START")
+        inst = wait_state(inst.id, "RUNNING")
+        log.info("RESIZED to %d OCPU / %d GB", ocpus, mem)
+        return inst
+
+    except oci.exceptions.ServiceError as e:
+        if is_capacity_error(e):
+            log.info("resize lost the race - reverting to %d/%d", have_ocpus, have_mem)
+        else:
+            log.info("resize failed: %s %s - %s", e.status, e.code, e.message)
+
+        try:
+            set_shape(inst.id, have_ocpus, have_mem)
+            cur = compute.get_instance(inst.id).data
+            if cur.lifecycle_state == "STOPPED" and not KEEP_STOPPED:
+                compute.instance_action(inst.id, "START")
+                cur = wait_state(inst.id, "RUNNING")
+            return cur
+        except oci.exceptions.ServiceError as re:
+            log.error("revert failed: %s - %s", re.status, re.message)
+            return compute.get_instance(inst.id).data
+
+
+def grow(inst, ad, fds, image_id, subnet_id):
+    """Phase 2 - wait for a free slice, then resize the instance we hold."""
+    fallback = (int(inst.shape_config.ocpus), int(inst.shape_config.memory_in_gbs))
+    log.info("have %d OCPU / %d GB, want %d OCPU / %d GB - probing for the rest",
+             fallback[0], fallback[1], TARGET_OCPUS, TARGET_MEM)
 
     attempt = 0
     while True:
         attempt += 1
-        try:
-            inst = compute.get_instance(inst.id).data
-            if inst.lifecycle_state == "RUNNING":
-                compute.instance_action(inst.id, "SOFTSTOP")
-            if inst.lifecycle_state != "STOPPED":
-                inst = wait_state(inst.id, "STOPPED")
-
-            set_shape(inst.id, TARGET_OCPUS, TARGET_MEM)
-            compute.instance_action(inst.id, "START")
-            inst = wait_state(inst.id, "RUNNING")
-            log.info("RESIZED to %d OCPU / %d GB on attempt %d",
-                     TARGET_OCPUS, TARGET_MEM, attempt)
-            return inst
-
-        except oci.exceptions.ServiceError as e:
-            if e.status == 429:
-                log.info("attempt %d: rate limited, backing off", attempt)
-                time.sleep(SLEEP_SECONDS * 3)
-            elif is_capacity_error(e):
-                log.info("attempt %d: no capacity to grow, reverting", attempt)
-            else:
-                log.info("attempt %d: %s %s - %s", attempt, e.status, e.code, e.message)
-
-            # always put it back the way it was, or we lose what we hold
-            try:
-                set_shape(inst.id, have_ocpus, have_mem)
-                cur = compute.get_instance(inst.id).data
-                if cur.lifecycle_state == "STOPPED" and not KEEP_STOPPED:
-                    compute.instance_action(inst.id, "START")
-                    wait_state(inst.id, "RUNNING")
-            except oci.exceptions.ServiceError as re:
-                log.error("revert failed: %s - %s", re.status, re.message)
+        if probe(ad, fds[attempt % len(fds)], image_id, subnet_id):
+            inst = resize(inst, TARGET_OCPUS, TARGET_MEM, fallback)
+            if int(inst.shape_config.ocpus) >= TARGET_OCPUS:
+                return inst
+        else:
+            log.info("attempt %d: no free slice yet", attempt)
 
         if MAX_ATTEMPTS and attempt >= MAX_ATTEMPTS:
             log.info("stopping after %d attempt(s)", attempt)
@@ -270,19 +335,25 @@ def main():
     fds = [f.name for f in identity.list_fault_domains(compartment, ad).data]
     log.info("availability domain: %s  fault domains: %s", ad, fds)
 
+    cleanup_probes()
+    image_id = find_image()
+    subnet_id = ensure_network()
+
     inst = find_instance()
-
-    if inst is None:
-        log.info("phase 1: no instance yet")
-        inst = grab(ad, fds)
+    try:
         if inst is None:
-            return                                  # ran out of attempts
+            log.info("phase 1: no instance yet")
+            inst = grab(ad, fds, image_id, subnet_id)
+            if inst is None:
+                return                              # ran out of attempts
 
-    if int(inst.shape_config.ocpus) < TARGET_OCPUS:
-        log.info("phase 2: growing existing instance")
-        inst = grow(inst)
-    else:
-        log.info("already at target size")
+        if int(inst.shape_config.ocpus) < TARGET_OCPUS:
+            log.info("phase 2: growing the instance we hold")
+            inst = grow(inst, ad, fds, image_id, subnet_id)
+        else:
+            log.info("already at target size")
+    finally:
+        cleanup_probes()                            # never leak quota
 
     report(inst)
 

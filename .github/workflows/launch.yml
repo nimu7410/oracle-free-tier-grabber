@@ -55,7 +55,7 @@ jobs:
           STEP_MEM: "6"
           TARGET_OCPUS: "2"     # then grow the same instance to this
           TARGET_MEM: "12"
-          KEEP_STOPPED: "1"     # leave it powered off between attempts
+          KEEP_STOPPED: "0"     # a stopped A1 does not reserve its cores
           MAX_ATTEMPTS: "340"
           SLEEP_SECONDS: "60"
         run: python launch.py

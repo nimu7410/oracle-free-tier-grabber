@@ -2,7 +2,7 @@ name: grab-free-instance
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # every 15 min (GitHub may delay under load)
+    - cron: "0 */5 * * *"    # restart the long poller (job itself runs ~5.5h)
   workflow_dispatch:          # lets you trigger a run by hand
 
 concurrency:
@@ -16,7 +16,7 @@ permissions:
 jobs:
   launch:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -39,8 +39,8 @@ jobs:
           OCI_REGION:      ${{ secrets.OCI_REGION }}
           OCI_KEY:         ${{ secrets.OCI_KEY }}
           SSH_PUB_KEY_PATH: ssh.pub
-          MAX_ATTEMPTS: "18"
-          SLEEP_SECONDS: "55"
+          MAX_ATTEMPTS: "340"
+          SLEEP_SECONDS: "60"
         run: python launch.py
 
       - name: Announce success

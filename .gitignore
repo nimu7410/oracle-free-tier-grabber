@@ -1,0 +1,6 @@
+*.pem
+*.key
+ssh-key-*
+Config file.txt
+launch.log
+__pycache__/

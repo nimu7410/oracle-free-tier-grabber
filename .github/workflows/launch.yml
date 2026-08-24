@@ -1,0 +1,66 @@
+name: grab-free-instance
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"   # every 15 min (GitHub may delay under load)
+  workflow_dispatch:          # lets you trigger a run by hand
+
+concurrency:
+  group: grab                 # never two attempts at once
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write               # so a success can open an issue
+
+jobs:
+  launch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Write SSH public key
+        run: echo "${{ secrets.SSH_PUB_KEY }}" > ssh.pub
+
+      - name: Attempt launch
+        id: attempt
+        env:
+          OCI_USER:        ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY:     ${{ secrets.OCI_TENANCY }}
+          OCI_REGION:      ${{ secrets.OCI_REGION }}
+          OCI_KEY:         ${{ secrets.OCI_KEY }}
+          SSH_PUB_KEY_PATH: ssh.pub
+          MAX_ATTEMPTS: "10"
+          SLEEP_SECONDS: "55"
+        run: python launch.py
+
+      - name: Announce success
+        if: steps.attempt.outputs.launched == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IP: ${{ steps.attempt.outputs.public_ip }}
+        run: |
+          gh issue create \
+            --title "Instance created - $IP" \
+            --body "A1.Flex is up. Log in with:
+
+          \`\`\`
+          ssh -i ssh-key-2026-08-24.key ubuntu@$IP
+          \`\`\`
+
+          Disable the \`grab-free-instance\` workflow now."
+
+      - name: Stop the schedule
+        if: steps.attempt.outputs.launched == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow disable grab-free-instance

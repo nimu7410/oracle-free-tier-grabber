@@ -1,8 +1,10 @@
 """Self-check for the two-phase grab/grow logic. Run: python test_launch.py"""
 import os, sys, types
 
-os.environ.update(SLEEP_SECONDS="0", STEP_OCPUS="1", STEP_MEM="6",
-                  TARGET_OCPUS="2", TARGET_MEM="12", SSH_PUB_KEY_PATH="ssh-key-2026-08-24.key.pub")
+for k, v in dict(SLEEP_SECONDS="0", STEP_OCPUS="1", STEP_MEM="6", TARGET_OCPUS="2",
+                 TARGET_MEM="12", MAX_ATTEMPTS="0",
+                 SSH_PUB_KEY_PATH="ssh-key-2026-08-24.key.pub").items():
+    os.environ.setdefault(k, v)   # CI supplies its own ssh.pub path
 
 import oci
 import launch

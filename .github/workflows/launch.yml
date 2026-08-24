@@ -27,11 +27,20 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Self-check
-        run: python test_launch.py
-
       - name: Write SSH public key
         run: echo "${{ secrets.SSH_PUB_KEY }}" > ssh.pub
+
+      # runs entirely against fakes - needs the config only because launch.py
+      # builds its clients at import time
+      - name: Self-check
+        env:
+          OCI_USER:        ${{ secrets.OCI_USER }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_TENANCY:     ${{ secrets.OCI_TENANCY }}
+          OCI_REGION:      ${{ secrets.OCI_REGION }}
+          OCI_KEY:         ${{ secrets.OCI_KEY }}
+          SSH_PUB_KEY_PATH: ssh.pub
+        run: python test_launch.py
 
       - name: Grab then grow
         id: attempt

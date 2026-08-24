@@ -27,10 +27,13 @@ jobs:
 
       - run: pip install -r requirements.txt
 
+      - name: Self-check
+        run: python test_launch.py
+
       - name: Write SSH public key
         run: echo "${{ secrets.SSH_PUB_KEY }}" > ssh.pub
 
-      - name: Attempt launch
+      - name: Grab then grow
         id: attempt
         env:
           OCI_USER:        ${{ secrets.OCI_USER }}
@@ -39,28 +42,42 @@ jobs:
           OCI_REGION:      ${{ secrets.OCI_REGION }}
           OCI_KEY:         ${{ secrets.OCI_KEY }}
           SSH_PUB_KEY_PATH: ssh.pub
+          STEP_OCPUS: "1"       # grab this much first - far easier to get
+          STEP_MEM: "6"
+          TARGET_OCPUS: "2"     # then grow the same instance to this
+          TARGET_MEM: "12"
+          KEEP_STOPPED: "1"     # leave it powered off between attempts
           MAX_ATTEMPTS: "340"
           SLEEP_SECONDS: "60"
         run: python launch.py
 
-      - name: Announce success
-        if: steps.attempt.outputs.launched == 'true'
+      - name: Announce
+        if: steps.attempt.outputs.ocpus != ''
         env:
           GH_TOKEN: ${{ github.token }}
           IP: ${{ steps.attempt.outputs.public_ip }}
+          OCPUS: ${{ steps.attempt.outputs.ocpus }}
+          DONE: ${{ steps.attempt.outputs.done }}
         run: |
-          gh issue create \
-            --title "Instance created - $IP" \
-            --body "A1.Flex is up. Log in with:
+          if [ "$DONE" = "true" ]; then
+            TITLE="Instance at 2 OCPU / 12 GB - $IP"
+            NOTE="Target reached. Start it from the console when you want it."
+          else
+            TITLE="Instance held at $OCPUS OCPU - $IP"
+            NOTE="Holding this one; still retrying to grow it to 2 OCPU / 12 GB."
+          fi
+          # don't reopen the same notice every run while we're still growing
+          if gh issue list --state open --search "$TITLE in:title" | grep -qF "$TITLE"; then
+            echo "already reported"; exit 0
+          fi
+          gh issue create --title "$TITLE" --body "$NOTE
 
           \`\`\`
           ssh -i ssh-key-2026-08-24.key ubuntu@$IP
-          \`\`\`
-
-          Disable the \`grab-free-instance\` workflow now."
+          \`\`\`"
 
       - name: Stop the schedule
-        if: steps.attempt.outputs.launched == 'true'
+        if: steps.attempt.outputs.done == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh workflow disable grab-free-instance

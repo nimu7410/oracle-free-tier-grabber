@@ -97,7 +97,8 @@ def find_image():
 def main():
     ads = identity.list_availability_domains(compartment).data
     ad = ads[AD_INDEX].name
-    log.info("availability domain: %s", ad)
+    fds = [f.name for f in identity.list_fault_domains(compartment, ad).data]
+    log.info("availability domain: %s  fault domains: %s", ad, fds)
 
     details = oci.core.models.LaunchInstanceDetails(
         compartment_id=compartment,
@@ -116,6 +117,7 @@ def main():
     attempt = 0
     while True:
         attempt += 1
+        details.fault_domain = fds[attempt % len(fds)]
         try:
             inst = compute.launch_instance(details).data
             log.info("LAUNCHED on attempt %d - %s", attempt, inst.id)

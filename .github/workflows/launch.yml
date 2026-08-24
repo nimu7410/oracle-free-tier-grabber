@@ -16,7 +16,7 @@ permissions:
 jobs:
   launch:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -39,7 +39,7 @@ jobs:
           OCI_REGION:      ${{ secrets.OCI_REGION }}
           OCI_KEY:         ${{ secrets.OCI_KEY }}
           SSH_PUB_KEY_PATH: ssh.pub
-          MAX_ATTEMPTS: "10"
+          MAX_ATTEMPTS: "18"
           SLEEP_SECONDS: "55"
         run: python launch.py
 
